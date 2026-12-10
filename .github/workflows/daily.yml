@@ -1,0 +1,25 @@
+name: Daily q-fin papers
+on:
+  schedule:
+    - cron: "0 7 * * 1-5"   # 07:00 UTC weekdays, after arXiv's nightly announcement
+  workflow_dispatch: {}
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Today's announcement
+        run: python fetch_papers.py daily
+      - name: Safety net, re-check the past 7 days
+        run: python fetch_papers.py backfill "$(date -u -d '7 days ago' +%F)" "$(date -u -d 'yesterday' +%F)"
+      - name: Commit
+        run: |
+          git config user.name "qfin-bot"
+          git config user.email "qfin-bot@users.noreply.github.com"
+          git add data
+          git diff --cached --quiet || git commit -m "Papers for $(date -u +%F)"
+          git push
