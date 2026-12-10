@@ -106,9 +106,16 @@ def api_range(day):
     while True:
         url = API_URL + "?" + urllib.parse.urlencode({"search_query": q, "start": start, "max_results": 200,
                                                       "sortBy": "submittedDate", "sortOrder": "ascending"})
-        root = ET.fromstring(get(url))
-        total = int(root.findtext("os:totalResults", "0", NS))
-        entries = root.findall("atom:entry", NS)
+        for attempt in range(5):
+            root = ET.fromstring(get(url))
+            total = int(root.findtext("os:totalResults", "0", NS))
+            entries = root.findall("atom:entry", NS)
+            if entries or start >= total:
+                break
+            print(f"  {day}: empty page at {start}/{total}, retrying", file=sys.stderr)
+            time.sleep(10 * (attempt + 1))
+        else:
+            raise RuntimeError(f"{day}: arXiv kept returning empty pages at {start} of {total}")
         for e in entries:
             aid = re.sub(r"v\d+$", "", e.findtext("atom:id", "", NS).rsplit("/abs/", 1)[-1])
             cats = [c.get("term") for c in e.findall("atom:category", NS)]
@@ -150,10 +157,11 @@ def merge(papers, incoming):
     return added
 
 
-def write_day(day, items):
+def write_day(day, papers, revised=()):
+    """Rebuild a day's page from every paper in the master list filed on that day."""
     os.makedirs(DAILY, exist_ok=True)
-    fresh = [p for p in items if not p["announce_type"].startswith("replace")]
-    revised = [p for p in items if p["announce_type"].startswith("replace")]
+    fresh = [p for p in papers.values() if p["announced"] == day]
+    revised = list(revised)
     lines = [f"# q-fin papers, {day}", "",
              f"{len(fresh)} papers ({sum(p['announce_type'] == 'new' for p in fresh)} new in q-fin, "
              f"{sum(p['announce_type'] != 'new' for p in fresh)} cross-listed from other fields). "
@@ -177,7 +185,7 @@ def main():
         announced, items = parse_rss(get(RSS_URL))
         added = merge(papers, items)
         if items:
-            write_day(announced, items)
+            write_day(announced, papers, [p for p in items if p["announce_type"].startswith("replace")])
         print(f"{announced}: feed listed {len(items)}, {len(added)} added to the master list")
     elif cmd == "backfill":
         d0 = date.fromisoformat(sys.argv[2])
@@ -187,8 +195,9 @@ def main():
             items = api_range(d)
             added = merge(papers, items)
             if added:
-                write_day(d.isoformat(), added)
-            print(f"{d}: API found {len(items)}, {len(added)} not already held")
+                write_day(d.isoformat(), papers)
+            print(f"{d}: API found {len(items)}, {len(added)} not already held", flush=True)
+            save_master(papers)
             d += timedelta(days=1)
     else:
         sys.exit(__doc__)
