@@ -2,7 +2,7 @@
 """Collect every quantitative finance (q-fin) paper arXiv publishes.
 
   python fetch_papers.py daily                         # today's announcement (run once a weekday)
-  python fetch_papers.py backfill 2026-12-01 2026-12-09  # fill a date range from the arXiv API
+  python fetch_papers.py backfill 2026-12-01 2026-12-09  # every paper first posted in a date range
 
 Output:
   data/papers.jsonl        one line per paper, never duplicated (the master list)
@@ -11,12 +11,13 @@ Output:
 "daily" reads arXiv's own announcement feed, which is the exact list arXiv
 publishes each weekday: new q-fin papers, plus papers from other fields
 cross-listed to q-fin. Revisions of older papers are recorded separately.
-"backfill" uses the arXiv search API by submission date, for days the daily
-run missed. No third-party packages.
+"backfill" uses arXiv's bulk-harvest service (OAI-PMH), which lists every
+q-fin record including cross-lists. Backfilled papers are filed under the
+date their first version was posted. No third-party packages.
 """
-import json, os, re, sys, time, urllib.parse, urllib.request
+import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
-from datetime import date, datetime, timedelta
+from datetime import date
 from email.utils import parsedate_to_datetime
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -24,7 +25,6 @@ DATA = os.path.join(ROOT, "data")
 MASTER = os.path.join(DATA, "papers.jsonl")
 DAILY = os.path.join(DATA, "daily")
 RSS_URL = "https://rss.arxiv.org/rss/q-fin"
-API_URL = "https://export.arxiv.org/api/query"
 UA = {"User-Agent": "qfin-paper-collector/1.0"}
 NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom",
       "dc": "http://purl.org/dc/elements/1.1/", "os": "http://a9.com/-/spec/opensearch/1.1/"}
@@ -98,45 +98,76 @@ def parse_rss(xml_bytes):
     return announced, out
 
 
-# ---------- search API, for backfilling missed days ----------
-def api_range(day):
-    d = day.strftime("%Y%m%d")
-    q = f"cat:q-fin.* AND submittedDate:[{d}0000 TO {d}2359]"
-    start, out = 0, []
+# ---------- bulk harvest (OAI-PMH), for history and missed days ----------
+# arXiv's search API misses q-fin.EC papers (arXiv treats q-fin.EC as an alias of
+# econ.GN), so history comes from the bulk-harvest service, which lists every
+# record in the q-fin set, cross-lists included.
+OAI_URL = "https://oaipmh.arxiv.org/oai"
+RAW = "{http://arxiv.org/OAI/arXivRaw/}"
+OAI = "{http://www.openarchives.org/OAI/2.0/}"
+
+
+def oai_get(params):
+    url = OAI_URL + "?" + urllib.parse.urlencode(params)
+    for n in range(8):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r:
+                return ET.fromstring(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code != 503 or n == 7:
+                raise
+            wait = int(e.headers.get("Retry-After") or 30)
+            print(f"  harvest busy, waiting {wait}s", file=sys.stderr)
+            time.sleep(wait)
+        except Exception as e:
+            if n == 7:
+                raise
+            print(f"  retry after error: {e}", file=sys.stderr)
+            time.sleep(20 * (n + 1))
+
+
+def harvest(changed_since, first_version_since):
+    """Every q-fin paper whose first version is on or after first_version_since."""
+    params = {"verb": "ListRecords", "metadataPrefix": "arXivRaw", "set": "q-fin", "from": changed_since}
+    out, pages = [], 0
     while True:
-        url = API_URL + "?" + urllib.parse.urlencode({"search_query": q, "start": start, "max_results": 200,
-                                                      "sortBy": "submittedDate", "sortOrder": "ascending"})
-        for attempt in range(5):
-            root = ET.fromstring(get(url))
-            total = int(root.findtext("os:totalResults", "0", NS))
-            entries = root.findall("atom:entry", NS)
-            if entries or start >= total:
-                break
-            print(f"  {day}: empty page at {start}/{total}, retrying", file=sys.stderr)
-            time.sleep(10 * (attempt + 1))
-        else:
-            raise RuntimeError(f"{day}: arXiv kept returning empty pages at {start} of {total}")
-        for e in entries:
-            aid = re.sub(r"v\d+$", "", e.findtext("atom:id", "", NS).rsplit("/abs/", 1)[-1])
-            cats = [c.get("term") for c in e.findall("atom:category", NS)]
-            prim = e.find("arxiv:primary_category", NS)
-            primary = prim.get("term") if prim is not None else (cats[0] if cats else "")
+        root = oai_get(params)
+        err = root.find(OAI + "error")
+        if err is not None:
+            if err.get("code") == "noRecordsMatch":
+                return out
+            raise RuntimeError(f"harvest error: {err.get('code')} {err.text}")
+        lst = root.find(OAI + "ListRecords")
+        for rec in lst.findall(OAI + "record"):
+            m = rec.find(f"{OAI}metadata/{RAW}arXivRaw")
+            if m is None:
+                continue
+            v1 = m.find(f"{RAW}version/{RAW}date")
+            created = parsedate_to_datetime(v1.text).date().isoformat() if v1 is not None else ""
+            if created < first_version_since:
+                continue
+            aid = m.findtext(RAW + "id")
+            cats = (m.findtext(RAW + "categories") or "").split()
+            primary = cats[0] if cats else ""
             out.append({
                 "id": aid,
-                "title": clean(e.findtext("atom:title", "", NS)),
-                "authors": ", ".join(clean(a.findtext("atom:name", "", NS)) for a in e.findall("atom:author", NS)),
-                "abstract": clean(e.findtext("atom:summary", "", NS)),
+                "title": clean(m.findtext(RAW + "title")),
+                "authors": clean(m.findtext(RAW + "authors")),
+                "abstract": clean(m.findtext(RAW + "abstract")),
                 "categories": cats,
                 "primary_category": primary,
                 "announce_type": "new" if primary.startswith("q-fin") else "cross",
                 "url": f"https://arxiv.org/abs/{aid}",
                 "pdf": f"https://arxiv.org/pdf/{aid}",
-                "announced": day.isoformat(),  # submission date when backfilled
+                "announced": created,  # first-version date when harvested
             })
-        start += len(entries)
-        time.sleep(3)  # arXiv's requested rate limit
-        if not entries or start >= total:
+        pages += 1
+        token = lst.find(OAI + "resumptionToken")
+        print(f"  page {pages}: {len(out)} papers so far", file=sys.stderr, flush=True)
+        if token is None or not (token.text or "").strip():
             return out
+        params = {"verb": "ListRecords", "resumptionToken": token.text.strip()}
+        time.sleep(3)
 
 
 # ---------- writing ----------
@@ -188,17 +219,14 @@ def main():
             write_day(announced, papers, [p for p in items if p["announce_type"].startswith("replace")])
         print(f"{announced}: feed listed {len(items)}, {len(added)} added to the master list")
     elif cmd == "backfill":
-        d0 = date.fromisoformat(sys.argv[2])
-        d1 = date.fromisoformat(sys.argv[3]) if len(sys.argv) > 3 else d0
-        d = d0
-        while d <= d1:
-            items = api_range(d)
-            added = merge(papers, items)
-            if added:
-                write_day(d.isoformat(), papers)
-            print(f"{d}: API found {len(items)}, {len(added)} not already held", flush=True)
-            save_master(papers)
-            d += timedelta(days=1)
+        # backfill FROM [TO]: every paper first posted between the two dates
+        d0 = sys.argv[2]
+        d1 = sys.argv[3] if len(sys.argv) > 3 else "9999-12-31"
+        items = [p for p in harvest(d0, d0) if p["announced"] <= d1]
+        added = merge(papers, items)
+        for day in sorted({p["announced"] for p in added}):
+            write_day(day, papers)
+        print(f"harvest found {len(items)} papers, {len(added)} not already held")
     else:
         sys.exit(__doc__)
     save_master(papers)
